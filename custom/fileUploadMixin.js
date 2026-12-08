@@ -1,13 +1,14 @@
 import { mapGetters } from 'vuex';
 import { useAlert } from 'dashboard/composables';
-import { checkFileSizeLimit } from 'shared/helpers/FileHelper';
+import { checkFileSizeLimit, isFileEmpty } from 'shared/helpers/FileHelper';
 import { DirectUpload } from 'activestorage';
+import { setDirectUploadAuthHeaders } from 'dashboard/helper/directUploadsHelper';
 
-// Limite máximo de upload customizado (ignora limite por canal e valor padrão do globalConfig)
+// [custom] Limite máximo de upload (ignora limite por canal e valor padrão do globalConfig)
 const CUSTOM_MAX_UPLOAD_SIZE_MB = 200;
 
 /**
- * CUSTOMIZAÇÃO: removido Math.min(channelLimit, installationLimit) para que o limite
+ * [custom] removido Math.min(channelLimit, installationLimit) para que o limite
  * por canal (ex: 16 MB WhatsApp imagem/vídeo) não bloqueie o upload no frontend.
  * O limite real é controlado pelo ATTACHMENT_FILE_MAX_UPLOAD_SIZE no backend (200 MB).
  */
@@ -21,6 +22,9 @@ export default {
   methods: {
     maxSizeFor(_mime) {
       return CUSTOM_MAX_UPLOAD_SIZE_MB;
+    },
+    alertEmptyFile() {
+      useAlert(this.$t('CONVERSATION.FILE_IS_EMPTY'));
     },
     alertOverLimit(maxSizeMB) {
       useAlert(
@@ -43,6 +47,11 @@ export default {
       const mime = file.file?.type || file.type;
       const maxSizeMB = this.maxSizeFor(mime);
 
+      if (isFileEmpty(file)) {
+        this.alertEmptyFile();
+        return;
+      }
+
       if (!checkFileSizeLimit(file, maxSizeMB)) {
         this.alertOverLimit(maxSizeMB);
         return;
@@ -53,10 +62,7 @@ export default {
         `/api/v1/accounts/${this.accountId}/conversations/${this.currentChat.id}/direct_uploads`,
         {
           directUploadWillCreateBlobWithXHR: xhr => {
-            xhr.setRequestHeader(
-              'api_access_token',
-              this.currentUser.access_token
-            );
+            setDirectUploadAuthHeaders(xhr);
           },
         }
       );
@@ -75,6 +81,11 @@ export default {
 
       const mime = file.file?.type || file.type;
       const maxSizeMB = this.maxSizeFor(mime);
+
+      if (isFileEmpty(file)) {
+        this.alertEmptyFile();
+        return;
+      }
 
       if (!checkFileSizeLimit(file, maxSizeMB)) {
         this.alertOverLimit(maxSizeMB);

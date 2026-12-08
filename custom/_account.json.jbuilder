@@ -1,4 +1,5 @@
 json.settings resource.settings
+json.reporting_timezone ActiveSupport::TimeZone[resource.reporting_timezone].tzinfo.name if resource.reporting_timezone.present?
 json.created_at resource.created_at
 if resource.custom_attributes.present?
   json.custom_attributes do
@@ -6,6 +7,8 @@ if resource.custom_attributes.present?
     json.subscribed_quantity resource.custom_attributes['subscribed_quantity']
     json.subscription_status resource.custom_attributes['subscription_status']
     json.subscription_ends_on resource.custom_attributes['subscription_ends_on']
+    json.subscription_cancels_on resource.custom_attributes['subscription_cancels_on']
+    json.billing_currency resource.billing_currency if resource.respond_to?(:billing_currency) && Enterprise::Billing::Currencies.enabled?
     json.website resource.custom_attributes['website'] if resource.custom_attributes['website'].present?
     json.industry resource.custom_attributes['industry'] if resource.custom_attributes['industry'].present?
     json.company_size resource.custom_attributes['company_size'] if resource.custom_attributes['company_size'].present?
@@ -14,21 +17,28 @@ if resource.custom_attributes.present?
     json.referral_source resource.custom_attributes['referral_source'] if resource.custom_attributes['referral_source'].present?
     json.brand_info resource.custom_attributes['brand_info'] if resource.custom_attributes['brand_info'].present?
     json.onboarding_step resource.onboarding_step if resource.onboarding_step.present?
+    if resource.custom_attributes['help_center_generation_id'].present?
+      json.help_center_generation_id resource.custom_attributes['help_center_generation_id']
+    end
+    # [custom] cor do tema por conta (usada pelo script de tema dinâmico no vueapp.html.erb)
+    json.theme_primary_color resource.custom_attributes['theme_primary_color'] if resource.custom_attributes['theme_primary_color'].present?
     json.marked_for_deletion_at resource.custom_attributes['marked_for_deletion_at'] if resource.custom_attributes['marked_for_deletion_at'].present?
     if resource.custom_attributes['marked_for_deletion_reason'].present?
       json.marked_for_deletion_reason resource.custom_attributes['marked_for_deletion_reason']
     end
-    json.theme_primary_color resource.custom_attributes['theme_primary_color'] if resource.custom_attributes['theme_primary_color'].present?
   end
 end
-# Exposto fora do bloco custom_attributes para garantir presença mesmo quando
+# [custom] exposto fora do bloco custom_attributes para garantir presença mesmo quando
 # custom_attributes está vazio ou nil (hash vazio é blank? == true no Rails)
 json.agent_see_all_conversations((resource.custom_attributes || {})['agent_see_all_conversations'] == true)
-json.domain resource.domain
-json.features resource.enabled_features
-json.id resource.id
-json.locale resource.locale
-json.name resource.name
-json.support_email resource.support_email
-json.status resource.status
-json.cache_keys resource.cache_keys
+json.domain @account.domain
+features = @account.enabled_features
+features.delete(Shopify::FeatureGate::ACCOUNT_FEATURE) unless Shopify::FeatureGate.enabled?(account: @account)
+json.features features
+json.id @account.id
+json.locale @account.locale
+json.name @account.name
+json.support_email @account.support_email
+json.brand_logo_email_url @account.brand_logo_email.attached? ? url_for(@account.brand_logo_email) : nil
+json.status @account.status
+json.cache_keys @account.cache_keys

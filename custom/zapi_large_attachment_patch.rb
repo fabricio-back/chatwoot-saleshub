@@ -64,6 +64,10 @@ Rails.application.config.after_initialize do
       Rails.logger.error "[ZapiPatch] Z-API rejeitou mídia msg=#{message.id}: #{e.message}"
       message.update(status: :failed,
                      external_error: 'Z-API rejeitou o arquivo. Verifique tamanho e formato.')
+    rescue Whatsapp::Session::Errors::Error
+      # v4.20+: falhas de transporte/sessão (timeout, desconectado, resultado incerto) são
+      # tratadas pelo SendReplyJob (retry_on / marcação de falha) — não interferir.
+      raise
     rescue StandardError => e
       # Erro inesperado (falha de disco, OOM, etc.) — logar stacktrace e avisar usuário.
       Rails.logger.error "[ZapiPatch] Erro inesperado msg=#{message.id}: #{e.class}: #{e.message}\n" \

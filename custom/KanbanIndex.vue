@@ -12,9 +12,9 @@ const store = useStore();
 
 const labels = useMapGetter('labels/getLabels');
 
-// Admin check: administrators see all, agents see only their own
-const currentUser = computed(() => store.getters['auth/getCurrentUser']);
-const isAdmin = computed(() => currentUser.value?.role === 'administrator');
+// [saleshub] Administradores veem todos os cards; agentes só os seus (assignee ou participante)
+const currentRole = useMapGetter('getCurrentRole');
+const isAdmin = computed(() => currentRole.value === 'administrator');
 
 // columns: { [labelTitle]: { conversations, loading, color, title } }
 const columns = ref({});
@@ -42,6 +42,11 @@ const noteSaved = ref(false); // feedback visual do botão Salvar nota
 const loadedContactNote = ref(''); // rastreia nota carregada da API (evita duplicatas)
 const cardHistory = ref({ loading: false, timeline: [] });
 
+// Data em que a etiqueta atual (última) do card foi atribuída — id -> epoch segundos.
+// Atualizado com precisão no drag-and-drop; no primeiro encontro do card via fetch,
+// usa a data de primeiro avistamento como aproximação (não há essa data na API de listagem).
+const labelEnteredAt = ref({});
+
 // --- Persistence ---
 const storageKey = suffix => `kanban-${suffix}-${accountId.value}`;
 
@@ -53,48 +58,46 @@ const loadPersisted = () => {
     if (hidden) hiddenColumns.value = new Set(JSON.parse(hidden));
     const savedNotes = localStorage.getItem(storageKey('notes'));
     if (savedNotes) notes.value = JSON.parse(savedNotes);
+    const savedEnteredAt = localStorage.getItem(storageKey('labelEnteredAt'));
+    if (savedEnteredAt) labelEnteredAt.value = JSON.parse(savedEnteredAt);
   } catch { /* ignore */ }
-  // Carrega ordem do servidor em background (sobrescreve localStorage se diferente)
+  // [saleshub] ordem salva no perfil do usuário tem prioridade (sincroniza entre dispositivos)
   loadOrderFromServer();
 };
 
-// --- Server persistence for column order (per user, syncs across devices) ---
-let _saveOrderTimer = null;
-const saveOrderToServer = async () => {
-  try {
-    await axios.put('/api/v1/profile', {
-      custom_attributes: { kanban_column_order: columnOrder.value },
-    });
-  } catch { /* silent — falls back to localStorage */ }
+// --- [saleshub] Ordem das colunas salva no servidor (ui_settings do usuário, por conta) ---
+const serverOrderKey = () => `kanban_column_order_${accountId.value}`;
+let saveOrderTimer = null;
+const saveOrderToServer = () => {
+  const uiSettings = store.getters.getUISettings || {};
+  store.dispatch('updateUISettings', {
+    uiSettings: { ...uiSettings, [serverOrderKey()]: [...columnOrder.value] },
+  });
 };
-const loadOrderFromServer = async () => {
-  try {
-    const res = await axios.get('/api/v1/profile');
-    const serverOrder = res.data?.custom_attributes?.kanban_column_order;
-    if (Array.isArray(serverOrder) && serverOrder.length > 0) {
-      // Preserva labels locais que o servidor não conhece ainda
-      const serverSet = new Set(serverOrder);
-      const localRemainder = columnOrder.value.filter(t => !serverSet.has(t));
-      const merged = [...serverOrder, ...localRemainder];
-      if (merged.length > 0) {
-        columnOrder.value = merged;
-        try { localStorage.setItem(storageKey('order'), JSON.stringify(merged)); } catch { /**/ }
-      }
-    }
-  } catch { /* silent */ }
+const loadOrderFromServer = () => {
+  const serverOrder = (store.getters.getUISettings || {})[serverOrderKey()];
+  if (!Array.isArray(serverOrder) || serverOrder.length === 0) return;
+  // Preserva etiquetas locais que o servidor ainda não conhece
+  const serverSet = new Set(serverOrder);
+  const localRemainder = columnOrder.value.filter(t => !serverSet.has(t));
+  columnOrder.value = [...serverOrder, ...localRemainder];
+  try { localStorage.setItem(storageKey('order'), JSON.stringify(columnOrder.value)); } catch { /**/ }
 };
 
 const saveOrder = () => {
   try { localStorage.setItem(storageKey('order'), JSON.stringify(columnOrder.value)); } catch { /**/ }
-  // Debounce: salva no servidor 1s após última mudança
-  clearTimeout(_saveOrderTimer);
-  _saveOrderTimer = setTimeout(saveOrderToServer, 1000);
+  // Debounce: salva no servidor 1s após a última mudança
+  clearTimeout(saveOrderTimer);
+  saveOrderTimer = setTimeout(saveOrderToServer, 1000);
 };
 const saveHidden = () => {
   try { localStorage.setItem(storageKey('hidden'), JSON.stringify([...hiddenColumns.value])); } catch { /**/ }
 };
 const saveNotes = () => {
   try { localStorage.setItem(storageKey('notes'), JSON.stringify(notes.value)); } catch { /**/ }
+};
+const saveLabelEnteredAt = () => {
+  try { localStorage.setItem(storageKey('labelEnteredAt'), JSON.stringify(labelEnteredAt.value)); } catch { /**/ }
 };
 
 // --- Contact Notes API ---
@@ -178,21 +181,39 @@ const fetchColumn = async labelTitle => {
   if (!col) return;
   col.loading = true;
   try {
-    let all = [];
-    let page = 1;
-    const MAX_PAGES = 40; // ~1000 conversas por coluna; evita loop infinito em bug de API
-    while (page <= MAX_PAGES) {
-      const response = await axios.get(
-        `/api/v1/accounts/${accountId.value}/conversations`,
-        { params: { labels: labelTitle, status: 'open', assignee_type: isAdmin.value ? 'all' : 'mine', page } }
+    const MAX_PAGES = 5; // ~125 conversas por coluna; aumentar se precisar de mais histórico
+    // [saleshub] agentes só veem os próprios cards (assignee ou participante)
+    const assigneeType = isAdmin.value ? 'all' : 'mine';
+    const getPage = page => axios.get(
+      `/api/v1/accounts/${accountId.value}/conversations`,
+      { params: { labels: labelTitle, status: 'open', assignee_type: assigneeType, page } }
+    );
+
+    const first = await getPage(1);
+    let all = first.data?.data?.payload || [];
+
+    // all_count já vem filtrado por label+status (ConversationFinder aplica o
+    // filtro antes de contar), então dá para buscar as páginas restantes em
+    // paralelo em vez de uma sequência de requisições que espera cada anterior.
+    const meta = first.data?.data?.meta || {};
+    const totalCount = (assigneeType === 'mine' ? meta.mine_count : meta.all_count) ?? all.length;
+    const totalPages = Math.min(Math.ceil(totalCount / 25), MAX_PAGES);
+    if (totalPages > 1) {
+      const rest = await Promise.all(
+        Array.from({ length: totalPages - 1 }, (_, i) => getPage(i + 2))
       );
-      const payload = response.data?.data?.payload || [];
-      all = all.concat(payload);
-      // API retorna menos que 25 = última página
-      if (payload.length < 25) break;
-      page++;
+      rest.forEach(r => { all = all.concat(r.data?.data?.payload || []); });
     }
     col.conversations = all;
+
+    let touched = false;
+    all.forEach(c => {
+      if (labelEnteredAt.value[c.id] === undefined) {
+        labelEnteredAt.value[c.id] = c.timestamp || c.created_at || Math.floor(Date.now() / 1000);
+        touched = true;
+      }
+    });
+    if (touched) saveLabelEnteredAt();
   } catch {
     col.conversations = [];
   } finally {
@@ -226,6 +247,10 @@ const onDrop = async (event, targetLabel) => {
   const toCol = columns.value[targetLabel];
   if (fromCol) fromCol.conversations = fromCol.conversations.filter(c => c.id !== convId);
   if (toCol) toCol.conversations.unshift({ ...conv, labels: newLabels });
+
+  // Movido manualmente agora: data exata, ao contrário da aproximação do fetch inicial
+  labelEnteredAt.value[convId] = Math.floor(Date.now() / 1000);
+  saveLabelEnteredAt();
 
   try {
     await axios.post(
@@ -403,6 +428,8 @@ const visibleColumns = computed(() =>
 const showFilters = ref(false);
 const filterSearch = ref('');
 const filterAssignee = ref('');
+const filterDateFrom = ref('');
+const filterDateTo = ref('');
 
 const availableAssignees = computed(() => {
   const map = {};
@@ -416,38 +443,67 @@ const availableAssignees = computed(() => {
 });
 
 const hasActiveFilters = computed(
-  () => filterSearch.value.trim() !== '' || filterAssignee.value !== ''
+  () =>
+    filterSearch.value.trim() !== '' ||
+    filterAssignee.value !== '' ||
+    filterDateFrom.value !== '' ||
+    filterDateTo.value !== ''
 );
 
 const clearFilters = () => {
   filterSearch.value = '';
   filterAssignee.value = '';
+  filterDateFrom.value = '';
+  filterDateTo.value = '';
 };
 
-const filteredConvs = col => {
-  let convs = col.conversations;
-  // Exibe a conversa APENAS na coluna da última etiqueta atribuída
-  convs = convs.filter(c =>
-    Array.isArray(c.labels) && c.labels.length > 0 &&
-    c.labels[c.labels.length - 1] === col.title
-  );
+// labelsMap evita O(n) find no template a cada render
+const labelsMap = computed(() => {
+  const m = {};
+  for (const l of labels.value) m[l.title] = l;
+  return m;
+});
+
+const labelColor = title => labelsMap.value[title]?.color ?? '#6b7280';
+
+// computed evita recalcular filtros 3× por coluna por render
+const filteredConvsMap = computed(() => {
   const q = filterSearch.value.trim().toLowerCase();
-  if (q) {
-    convs = convs.filter(c =>
-      (c.meta?.sender?.name ?? '').toLowerCase().includes(q) ||
-      String(c.id).includes(q)
+  const result = {};
+  for (const col of labelColumns.value) {
+    const deduped = col.conversations.filter(c =>
+      Array.isArray(c.labels) && c.labels.length > 0 &&
+      c.labels[c.labels.length - 1] === col.title
     );
+    let filtered = deduped;
+    if (q) {
+      filtered = filtered.filter(c =>
+        (c.meta?.sender?.name ?? '').toLowerCase().includes(q) ||
+        String(c.id).includes(q)
+      );
+    }
+    if (filterAssignee.value) {
+      filtered = filtered.filter(c => String(c.meta?.assignee?.id) === String(filterAssignee.value));
+    }
+    if (filterDateFrom.value) {
+      const fromTs = new Date(`${filterDateFrom.value}T00:00:00`).getTime() / 1000;
+      filtered = filtered.filter(c => (labelEnteredAt.value[c.id] ?? 0) >= fromTs);
+    }
+    if (filterDateTo.value) {
+      const toTs = new Date(`${filterDateTo.value}T23:59:59`).getTime() / 1000;
+      filtered = filtered.filter(c => (labelEnteredAt.value[c.id] ?? 0) <= toTs);
+    }
+    result[col.title] = { convs: filtered, total: deduped.length };
   }
-  if (filterAssignee.value) {
-    convs = convs.filter(c => String(c.meta?.assignee?.id) === String(filterAssignee.value));
-  }
-  return convs;
-};
+  return result;
+});
 
 const activeFilterCount = computed(() => {
   let n = 0;
   if (filterSearch.value.trim()) n++;
   if (filterAssignee.value) n++;
+  if (filterDateFrom.value) n++;
+  if (filterDateTo.value) n++;
   return n;
 });
 
@@ -518,7 +574,7 @@ const buildLabelTimeline = (msgs, labelList = []) => {
         timeline.push({ label: ev.label, startTs: active[ev.label], endTs: ev.ts, active: false });
         delete active[ev.label];
       } else {
-        // Etiqueta removida sem evento de adição explícito (ex: label inicial da conversa)
+        // [saleshub] etiqueta removida sem evento de adição explícito (ex: etiqueta inicial da conversa)
         timeline.push({ label: ev.label, startTs: null, endTs: ev.ts, active: false });
       }
     }
@@ -687,6 +743,24 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
         <span class="absolute right-2.5 top-1/2 -translate-y-1/2 i-lucide-chevron-down size-3.5 text-n-slate-9 pointer-events-none" />
       </div>
 
+      <!-- Date filter (data em que a etiqueta atual foi atribuída) -->
+      <div class="flex items-center gap-1.5">
+        <span class="i-lucide-calendar size-3.5 text-n-slate-9 flex-shrink-0" />
+        <input
+          v-model="filterDateFrom"
+          type="date"
+          title="Etiqueta atribuída a partir de"
+          class="text-sm px-2 py-1.5 rounded-lg border border-n-weak bg-n-solid-2 text-n-slate-12 focus:outline-none focus:ring-1 focus:ring-[var(--color-woot-500)] focus:border-[var(--color-woot-500)]"
+        />
+        <span class="text-xs text-n-slate-9">até</span>
+        <input
+          v-model="filterDateTo"
+          type="date"
+          title="Etiqueta atribuída até"
+          class="text-sm px-2 py-1.5 rounded-lg border border-n-weak bg-n-solid-2 text-n-slate-12 focus:outline-none focus:ring-1 focus:ring-[var(--color-woot-500)] focus:border-[var(--color-woot-500)]"
+        />
+      </div>
+
       <!-- Clear filters -->
       <button
         v-if="hasActiveFilters"
@@ -699,7 +773,7 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
 
       <!-- Results summary -->
       <span v-if="hasActiveFilters" class="text-xs text-n-slate-9 ml-auto flex-shrink-0">
-        {{ visibleColumns.reduce((t, col) => t + filteredConvs(col).length, 0) }} conversa(s) encontrada(s)
+        {{ visibleColumns.reduce((t, col) => t + filteredConvsMap[col.title].convs.length, 0) }} conversa(s) encontrada(s)
       </span>
     </div>
 
@@ -757,7 +831,7 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
                   : 'bg-n-solid-3 text-n-slate-10'
               "
             >
-              {{ col.loading ? '…' : (hasActiveFilters ? filteredConvs(col).length + '/' + col.conversations.filter(c => Array.isArray(c.labels) && c.labels[c.labels.length - 1] === col.title).length : col.conversations.filter(c => Array.isArray(c.labels) && c.labels[c.labels.length - 1] === col.title).length) }}
+              {{ col.loading ? '…' : (hasActiveFilters ? filteredConvsMap[col.title].convs.length + '/' + filteredConvsMap[col.title].total : filteredConvsMap[col.title].total) }}
             </span>
             <button
               class="p-1 rounded text-n-slate-8 hover:text-n-slate-11 hover:bg-n-solid-3 transition-colors"
@@ -775,7 +849,7 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
             <span class="i-lucide-loader-circle size-5 text-n-slate-9 animate-spin" />
           </div>
           <div
-            v-else-if="filteredConvs(col).length === 0"
+            v-else-if="filteredConvsMap[col.title].convs.length === 0"
             class="flex flex-col items-center justify-center py-10 gap-2 text-n-slate-9"
           >
             <span class="i-lucide-inbox size-6 opacity-30" />
@@ -788,7 +862,7 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
           </div>
           <template v-else>
             <div
-              v-for="conv in filteredConvs(col)"
+              v-for="conv in filteredConvsMap[col.title].convs"
               :key="conv.id"
               draggable="true"
               class="rounded-lg bg-n-solid-1 border border-n-weak p-3 cursor-grab active:cursor-grabbing hover:border-n-strong hover:shadow-sm transition-all select-none"
@@ -832,8 +906,8 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
                   :key="lbl"
                   class="px-1.5 py-0.5 rounded text-[10px] font-medium"
                   :style="{
-                    backgroundColor: (labels.find(l => l.title === lbl)?.color ?? '#6b7280') + '22',
-                    color: labels.find(l => l.title === lbl)?.color ?? '#6b7280',
+                    backgroundColor: labelColor(lbl) + '22',
+                    color: labelColor(lbl),
                   }"
                 >{{ lbl }}</span>
               </div>
@@ -881,8 +955,8 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
                 :key="lbl"
                 class="px-2 py-0.5 rounded text-[11px] font-medium"
                 :style="{
-                  backgroundColor: (labels.find(l => l.title === lbl)?.color ?? '#6b7280') + '22',
-                  color: labels.find(l => l.title === lbl)?.color ?? '#6b7280',
+                  backgroundColor: labelColor(lbl) + '22',
+                  color: labelColor(lbl),
                 }"
               >{{ lbl }}</span>
             </template>
@@ -921,12 +995,12 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
                 <!-- Dot colorido -->
                 <div
                   class="size-2.5 rounded-full flex-shrink-0"
-                  :style="{ backgroundColor: labels.find(l => l.title === item.label)?.color ?? '#6b7280' }"
+                  :style="{ backgroundColor: labelColor(item.label) }"
                 />
                 <!-- Label -->
                 <span
                   class="text-[11px] font-medium flex-1 truncate"
-                  :style="{ color: labels.find(l => l.title === item.label)?.color ?? '#6b7280' }"
+                  :style="{ color: labelColor(item.label) }"
                 >{{ item.label }}</span>
                 <!-- Duração -->
                 <span
@@ -1055,7 +1129,7 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
                 <div class="flex flex-col items-center flex-shrink-0">
                   <div
                     class="size-3 rounded-full mt-1 ring-2 ring-n-solid-1"
-                    :style="{ backgroundColor: labels.find(l => l.title === item.label)?.color ?? '#6b7280' }"
+                    :style="{ backgroundColor: labelColor(item.label) }"
                   />
                   <div
                     v-if="idx < currentHistory.timeline.length - 1"
@@ -1071,8 +1145,8 @@ const currentHistory = computed(() => historyData.value[historyConvId.value] || 
                     <span
                       class="px-2 py-0.5 rounded text-[11px] font-medium"
                       :style="{
-                        backgroundColor: (labels.find(l => l.title === item.label)?.color ?? '#6b7280') + '22',
-                        color: labels.find(l => l.title === item.label)?.color ?? '#6b7280',
+                        backgroundColor: labelColor(item.label) + '22',
+                        color: labelColor(item.label),
                       }"
                     >{{ item.label }}</span>
                     <!-- Duração -->

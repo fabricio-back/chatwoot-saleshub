@@ -2,9 +2,10 @@ import { useMapGetter } from 'dashboard/composables/store';
 import { useAlert } from 'dashboard/composables';
 import { useI18n } from 'vue-i18n';
 import { DirectUpload } from 'activestorage';
-import { checkFileSizeLimit } from 'shared/helpers/FileHelper';
+import { setDirectUploadAuthHeaders } from 'dashboard/helper/directUploadsHelper';
+import { checkFileSizeLimit, isFileEmpty } from 'shared/helpers/FileHelper';
 
-// Limite máximo de upload customizado (ignora limite por canal e valor padrão do globalConfig)
+// [custom] Limite máximo de upload (ignora limite por canal e valor padrão do globalConfig)
 const CUSTOM_MAX_UPLOAD_SIZE_MB = 200;
 
 /**
@@ -14,7 +15,7 @@ const CUSTOM_MAX_UPLOAD_SIZE_MB = 200;
  * @param {Function} options.attachFile - Callback to handle file attachment
  * @param {boolean} options.isPrivateNote - Whether the upload is for a private note
  *
- * CUSTOMIZAÇÃO: removido Math.min(channelLimit, installationLimit) para que o limite
+ * [custom] removido Math.min(channelLimit, installationLimit) para que o limite
  * por canal (ex: 16 MB WhatsApp) não bloqueie o upload no frontend. O limite real é
  * controlado pelo ATTACHMENT_FILE_MAX_UPLOAD_SIZE no backend (env var = 200 MB).
  */
@@ -22,12 +23,13 @@ export const useFileUpload = ({ inbox, attachFile, isPrivateNote = false }) => {
   const { t } = useI18n();
 
   const accountId = useMapGetter('getCurrentAccountId');
-  const currentUser = useMapGetter('getCurrentUser');
   const currentChat = useMapGetter('getSelectedChat');
   const globalConfig = useMapGetter('globalConfig/get');
 
-  // Sempre retorna 200 MB — ignora limites por canal (ex: 16 MB WhatsApp)
+  // [custom] Sempre retorna 200 MB — ignora limites por canal (ex: 16 MB WhatsApp)
   const maxSizeFor = () => CUSTOM_MAX_UPLOAD_SIZE_MB;
+
+  const alertEmptyFile = () => useAlert(t('CONVERSATION.FILE_IS_EMPTY'));
 
   const alertOverLimit = maxSizeMB =>
     useAlert(
@@ -39,7 +41,13 @@ export const useFileUpload = ({ inbox, attachFile, isPrivateNote = false }) => {
   const handleDirectFileUpload = file => {
     if (!file) return;
 
-    const maxSizeMB = maxSizeFor();
+    const mime = file.file?.type || file.type;
+    const maxSizeMB = maxSizeFor(mime);
+
+    if (isFileEmpty(file)) {
+      alertEmptyFile();
+      return;
+    }
 
     if (!checkFileSizeLimit(file, maxSizeMB)) {
       alertOverLimit(maxSizeMB);
@@ -51,10 +59,7 @@ export const useFileUpload = ({ inbox, attachFile, isPrivateNote = false }) => {
       `/api/v1/accounts/${accountId.value}/conversations/${currentChat.value.id}/direct_uploads`,
       {
         directUploadWillCreateBlobWithXHR: xhr => {
-          xhr.setRequestHeader(
-            'api_access_token',
-            currentUser.value.access_token
-          );
+          setDirectUploadAuthHeaders(xhr);
         },
       }
     );
@@ -71,7 +76,13 @@ export const useFileUpload = ({ inbox, attachFile, isPrivateNote = false }) => {
   const handleIndirectFileUpload = file => {
     if (!file) return;
 
-    const maxSizeMB = maxSizeFor();
+    const mime = file.file?.type || file.type;
+    const maxSizeMB = maxSizeFor(mime);
+
+    if (isFileEmpty(file)) {
+      alertEmptyFile();
+      return;
+    }
 
     if (!checkFileSizeLimit(file, maxSizeMB)) {
       alertOverLimit(maxSizeMB);
@@ -82,7 +93,9 @@ export const useFileUpload = ({ inbox, attachFile, isPrivateNote = false }) => {
   };
 
   const onFileUpload = file => {
-    if (globalConfig.value.directUploadsEnabled) {
+    // The direct upload endpoint needs a conversation, so a file added before
+    // one exists is sent along with the message instead.
+    if (globalConfig.value.directUploadsEnabled && currentChat.value.id) {
       handleDirectFileUpload(file);
     } else {
       handleIndirectFileUpload(file);

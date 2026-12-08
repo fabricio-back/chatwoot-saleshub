@@ -8,17 +8,13 @@
 Rails.application.config.after_initialize do
   mod = Module.new do
     def conversation_created(event)
-      conversation, account = extract_conversation_and_account(event, 'conversation')
+      conversation, account = extract_conversation_and_account(event)
       return if conversation.pending?
 
       agent_see_all = (account.custom_attributes || {})['agent_see_all_conversations'] == true
 
       # Notifica administradores sempre; notifica agentes se a conta permite visibilidade total
-      recipients = if agent_see_all
-        account.users
-      else
-        account.users.joins(:account_users).where(account_users: { role: :administrator })
-      end
+      recipients = agent_see_all ? account.users : account.administrators
 
       recipients.each do |user|
         NotificationBuilder.new(

@@ -19,11 +19,11 @@ RUN apk add --no-cache \
     vips-dev \
     vips-tools
 
-# Clonar repositório Chatwoot — fixado na versão 4.12.0-fazer-ai.54
+# Clonar repositório Chatwoot — fixado na versão 4.20.3-fazer-ai.156
 # Para atualizar: troque a tag abaixo, verifique os diffs dos arquivos customizados e rebuilde
 RUN echo "=== BUILD TIMESTAMP: $CACHEBUST ===" && \
-    echo "Cloning Chatwoot v4.14.0-fazer-ai.81" && \
-    git clone --depth 1 --branch v4.14.0-fazer-ai.81 https://github.com/fazer-ai/chatwoot.git . || \
+    echo "Cloning Chatwoot v4.20.3-fazer-ai.156" && \
+    git clone --depth 1 --branch v4.20.3-fazer-ai.156 https://github.com/fazer-ai/chatwoot.git . || \
     git clone --depth 1 https://github.com/fazer-ai/chatwoot.git . && \
     echo "Clone completed at $(date)"
 
@@ -62,7 +62,7 @@ RUN find /build/app/javascript -type f \( -name "*.js" -o -name "*.ts" -o -name 
 # Instalar pnpm via corepack (versão fixada para evitar incompatibilidade)
 RUN echo "CACHEBUST=$CACHEBUST - Setting up pnpm" && \
     corepack enable && \
-    corepack prepare pnpm@9.15.4 --activate && \
+    corepack prepare pnpm@10.2.0 --activate && \
     pnpm --version
 
 # Instalar dependências Node
@@ -74,15 +74,16 @@ RUN echo "CACHEBUST=$CACHEBUST - Installing Node dependencies" && \
 ENV NODE_ENV=production
 ENV RAILS_ENV=production
 # Build SDK e App (Vite via pnpm para usar a versão correta do projeto)
-RUN echo "CACHEBUST=$CACHEBUST - Building frontend assets" && \
-    date && \
+RUN echo "CACHEBUST=$CACHEBUST - Building SDK" && \
     pnpm run build:sdk && \
+    test -f public/packs/js/sdk.js
+
+RUN echo "CACHEBUST=$CACHEBUST - Building frontend assets" && \
     pnpm exec vite build && \
-    echo "Build completed at $(date)" && \
-    ls -lh public/packs/ || echo "No packs directory"
+    test -n "$(find public/vite -type f -print -quit)"
 # Stage 2: Imagem Final com Assets
 # ========================================
-FROM ghcr.io/fazer-ai/chatwoot:v4.14.0-fazer-ai.81
+FROM ghcr.io/fazer-ai/chatwoot:v4.20.3-fazer-ai.156
 
 # Metadata
 LABEL maintainer="seu-email@exemplo.com"
@@ -90,6 +91,7 @@ LABEL description="Chatwoot Custom - Build completo com assets recompilados"
 LABEL version="1.5.0"
 
 # FFmpeg para transcodificação de vídeo (H.265→H.264, resize 720p) antes de enviar ao Z-API
+# (a imagem base v4.20 já inclui ffmpeg; mantido por segurança caso a base mude)
 RUN apk add --no-cache ffmpeg
 
 # Limpar assets Vite antigos e substituir pelos customizados
@@ -105,13 +107,13 @@ COPY --from=assets-builder /build/public/packs/js/sdk.js /app/public/packs/js/sd
 COPY ./custom/permission_filter_service.rb /app/app/services/conversations/permission_filter_service.rb
 COPY ./custom/conversation_finder.rb /app/app/finders/conversation_finder.rb
 COPY ./custom/_conversation.json.jbuilder /app/app/views/api/v1/conversations/partials/_conversation.json.jbuilder
-# Expõe theme_primary_color na API de conta (usado pelo script de tema dinâmico no frontend)
+# Expõe theme_primary_color e agent_see_all_conversations na API de conta (tema dinâmico / filtros no frontend)
 COPY ./custom/_account.json.jbuilder /app/app/views/api/v1/models/_account.json.jbuilder
 
 # Inicializador de brand (corrige logo no startup, se necessário)
 COPY ./custom/saleshub_brand.rb /app/config/initializers/saleshub_brand.rb
 # v1.13 — NotificationListener: apenas admins recebem notificação de conversa criada
-# (movido para initializer para não conflitar com autoloader Zeitwerk do Rails 7)
+# (initializer com prepend: preserva assignee_changed, message_created etc. do upstream)
 COPY ./custom/notification_listener_patch.rb /app/config/initializers/notification_listener_patch.rb
 # v1.13 — SearchService: aplica PermissionFilterService nas buscas
 COPY ./custom/search_service.rb /app/app/services/search_service.rb
@@ -121,11 +123,11 @@ COPY ./custom/remove_kanban_script.rb /app/config/initializers/remove_kanban_scr
 COPY ./custom/account_dashboard_patch.rb /app/config/initializers/account_dashboard_patch.rb
 # Tema dinâmico de cores por conta — rota GET /account_theme/:account_id
 COPY ./custom/account_theme_initializer.rb /app/config/initializers/account_theme_initializer.rb
-# Security: restringe agentes de ver conversas de outros no perfil do contato
-COPY ./custom/contact_conversations_filter.rb /app/config/initializers/contact_conversations_filter.rb
+# (contact_conversations_filter.rb removido: desde a v4.20 o Contacts::ConversationsController
+#  já filtra via Conversations::PermissionFilterService customizado acima)
 # Remove agente anterior dos participantes ao trocar o assignee
 COPY ./custom/remove_prev_assignee_from_participants.rb /app/config/initializers/remove_prev_assignee_from_participants.rb
-# Envia attachments Z-API via URL pública (remove limite de 5/16 MB e evita base64 em memória)
+# Envia attachments Z-API via URL pública / FFmpeg (remove limite de 5/16 MB)
 COPY ./custom/zapi_large_attachment_patch.rb /app/config/initializers/zapi_large_attachment_patch.rb
 
 # Copiar layout customizado com tema de cores
