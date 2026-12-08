@@ -19,11 +19,11 @@ RUN apk add --no-cache \
     vips-dev \
     vips-tools
 
-# Clonar repositório Chatwoot — fixado na versão 4.20.3-fazer-ai.156
+# Clonar repositório Chatwoot — fixado na versão 4.20.3-fazer-ai.157
 # Para atualizar: troque a tag abaixo, verifique os diffs dos arquivos customizados e rebuilde
 RUN echo "=== BUILD TIMESTAMP: $CACHEBUST ===" && \
-    echo "Cloning Chatwoot v4.20.3-fazer-ai.156" && \
-    git clone --depth 1 --branch v4.20.3-fazer-ai.156 https://github.com/fazer-ai/chatwoot.git . || \
+    echo "Cloning Chatwoot v4.20.3-fazer-ai.157" && \
+    git clone --depth 1 --branch v4.20.3-fazer-ai.157 https://github.com/fazer-ai/chatwoot.git . || \
     git clone --depth 1 https://github.com/fazer-ai/chatwoot.git . && \
     echo "Clone completed at $(date)"
 
@@ -83,7 +83,7 @@ RUN echo "CACHEBUST=$CACHEBUST - Building frontend assets" && \
     test -n "$(find public/vite -type f -print -quit)"
 # Stage 2: Imagem Final com Assets
 # ========================================
-FROM ghcr.io/fazer-ai/chatwoot:v4.20.3-fazer-ai.156
+FROM ghcr.io/fazer-ai/chatwoot:v4.20.3-fazer-ai.157
 
 # Metadata
 LABEL maintainer="seu-email@exemplo.com"

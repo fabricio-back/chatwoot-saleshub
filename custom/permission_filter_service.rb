@@ -1,4 +1,4 @@
-# [custom] Baseado no upstream v4.20.3-fazer-ai.156.
+# [custom] Baseado no upstream v4.20.3-fazer-ai.157.
 # Agentes veem apenas conversas onde são assignee OU participante (nas inboxes de que são membros),
 # a menos que o Super Admin tenha ativado "Agentes veem todas as conversas" para a conta.
 class Conversations::PermissionFilterService
@@ -41,21 +41,18 @@ class Conversations::PermissionFilterService
   def inbox_scoped_conversations
     return hinted_accessible_conversations if @plan_hint_selective_filter
 
-    conversations.where(inbox: user.inboxes.where(account_id: account.id))
+    # GroupAudience: the conversation's own inbox, and for a WhatsApp group every inbox it is on in.
+    conversations.through_inboxes(user.inboxes.where(account_id: account.id).select(:id))
   end
 
   # Mesmas linhas que o filtro por inbox. `inbox_id + 0` evita que o planner percorra a query
   # por um scan de inbox, que ele estima muito mal quando há um filtro seletivo (ex: etiquetas)
   # em contas grandes (CW-7787).
   def hinted_accessible_conversations
-    conversations.where(
-      '(conversations.inbox_id + 0) IN (
-        SELECT inbox_members.inbox_id FROM inbox_members
+    inbox_ids_sql = 'SELECT inbox_members.inbox_id FROM inbox_members
         INNER JOIN inboxes ON inboxes.id = inbox_members.inbox_id
-        WHERE inbox_members.user_id = :user_id AND inboxes.account_id = :account_id
-      )',
-      user_id: user.id, account_id: account.id
-    )
+        WHERE inbox_members.user_id = :user_id AND inboxes.account_id = :account_id'
+    conversations.where(GroupAudience.sql_through(inbox_ids_sql), user_id: user.id, account_id: account.id)
   end
 
   def account_user
