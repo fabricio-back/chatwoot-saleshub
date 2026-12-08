@@ -137,7 +137,8 @@ const syncColumns = labelList => {
       title: label.title,
       color: label.color || '#6b7280',
       conversations: columns.value[label.title]?.conversations || [],
-      loading: false,
+      loading: columns.value[label.title]?.loading || false,
+      fetched: columns.value[label.title]?.fetched || false,
     };
   });
   columns.value = updated;
@@ -145,8 +146,11 @@ const syncColumns = labelList => {
   const titles = labelList.map(l => l.title);
   const kept = columnOrder.value.filter(t => titles.includes(t));
   const added = titles.filter(t => !kept.includes(t));
-  columnOrder.value = [...kept, ...added];
-  saveOrder();
+  const nextOrder = [...kept, ...added];
+  if (nextOrder.join('\u0000') !== columnOrder.value.join('\u0000')) {
+    columnOrder.value = nextOrder;
+    saveOrder();
+  }
 };
 
 const toggleHidden = title => {
@@ -157,6 +161,8 @@ const toggleHidden = title => {
   }
   hiddenColumns.value = new Set(hiddenColumns.value); // trigger reactivity
   saveHidden();
+  const col = columns.value[title];
+  if (col && !hiddenColumns.value.has(title) && !col.fetched && !col.loading) fetchLabels([title]);
 };
 
 onMounted(() => {
@@ -167,64 +173,119 @@ onMounted(() => {
 watch(labels, newLabels => {
   if (newLabels.length > 0) {
     syncColumns(newLabels);
-    // Só faz fetch inicial uma vez. Atualizações subsequentes de labels
-    // (ex: mudança de cor) não recarregam todas as conversas.
-    if (!isRefreshing.value && Object.values(columns.value).every(c => c.conversations.length === 0)) {
-      fetchAll();
-    }
+    // Busca só colunas visíveis ainda não carregadas (carga inicial ou etiqueta nova).
+    // Atualizações de etiquetas existentes (ex: mudança de cor) não recarregam nada.
+    const pending = Object.values(columns.value)
+      .filter(c => !c.fetched && !c.loading && !hiddenColumns.value.has(c.title))
+      .map(c => c.title);
+    if (!isRefreshing.value && pending.length) fetchLabels(pending);
   }
 });
 
 // --- Fetch ---
-const fetchColumn = async labelTitle => {
-  const col = columns.value[labelTitle];
-  if (!col) return;
-  col.loading = true;
-  try {
-    const MAX_PAGES = 5; // ~125 conversas por coluna; aumentar se precisar de mais histórico
-    // [saleshub] agentes só veem os próprios cards (assignee ou participante)
-    const assigneeType = isAdmin.value ? 'all' : 'mine';
-    const getPage = page => axios.get(
-      `/api/v1/accounts/${accountId.value}/conversations`,
-      { params: { labels: labelTitle, status: 'open', assignee_type: assigneeType, page } }
-    );
+// Uma única busca com todas as etiquetas das colunas (a API faz OR entre elas): cada conversa
+// vem uma vez só, mesmo tendo várias etiquetas, e vai para a coluna da sua ÚLTIMA etiqueta —
+// a única onde o card é exibido. Antes era uma busca por coluna, e uma conversa com 3
+// etiquetas era baixada 3 vezes.
+const PAGE_SIZE = 25;
+const MAX_PAGES = 40; // ~1000 conversas abertas no quadro; aumentar se precisar de mais
+const PAGE_CONCURRENCY = 6; // páginas em paralelo, para não disparar dezenas de queries de uma vez
+const LABEL_ENTERED_TTL = 90 * 24 * 3600; // datas de etiqueta de cards que sumiram expiram em 90 dias
 
+const fetchLabels = async titles => {
+  const targets = titles.filter(t => columns.value[t]);
+  if (!targets.length) return;
+  targets.forEach(t => { columns.value[t].loading = true; });
+  // [saleshub] agentes só veem os próprios cards (assignee ou participante)
+  const assigneeType = isAdmin.value ? 'all' : 'mine';
+  const getPage = page => axios.get(
+    `/api/v1/accounts/${accountId.value}/conversations`,
+    { params: { labels: targets, status: 'open', assignee_type: assigneeType, page } }
+  );
+  try {
     const first = await getPage(1);
     let all = first.data?.data?.payload || [];
 
-    // all_count já vem filtrado por label+status (ConversationFinder aplica o
-    // filtro antes de contar), então dá para buscar as páginas restantes em
-    // paralelo em vez de uma sequência de requisições que espera cada anterior.
+    // A contagem já vem filtrada por etiqueta+status (o ConversationFinder filtra antes de
+    // contar), então as páginas restantes podem ser buscadas em paralelo, em lotes.
     const meta = first.data?.data?.meta || {};
     const totalCount = (assigneeType === 'mine' ? meta.mine_count : meta.all_count) ?? all.length;
-    const totalPages = Math.min(Math.ceil(totalCount / 25), MAX_PAGES);
-    if (totalPages > 1) {
-      const rest = await Promise.all(
-        Array.from({ length: totalPages - 1 }, (_, i) => getPage(i + 2))
-      );
-      rest.forEach(r => { all = all.concat(r.data?.data?.payload || []); });
+    const totalPages = Math.min(Math.ceil(totalCount / PAGE_SIZE), MAX_PAGES);
+    for (let page = 2; page <= totalPages; page += PAGE_CONCURRENCY) {
+      const batch = [];
+      for (let p = page; p < page + PAGE_CONCURRENCY && p <= totalPages; p++) batch.push(getPage(p));
+      // eslint-disable-next-line no-await-in-loop
+      const results = await Promise.all(batch);
+      results.forEach(r => { all = all.concat(r.data?.data?.payload || []); });
     }
-    col.conversations = all;
 
-    let touched = false;
+    const byLabel = Object.fromEntries(targets.map(t => [t, []]));
+    const seen = new Set();
+    const unique = [];
     all.forEach(c => {
+      if (seen.has(c.id)) return; // a lista pode mudar entre páginas e repetir itens
+      seen.add(c.id);
+      unique.push(c);
+      const last = Array.isArray(c.labels) ? c.labels[c.labels.length - 1] : undefined;
+      if (byLabel[last]) byLabel[last].push(c);
+    });
+    targets.forEach(t => {
+      const col = columns.value[t];
+      if (!col) return;
+      col.conversations = byLabel[t];
+      col.fetched = true;
+    });
+
+    // Data de entrada na etiqueta: primeiro avistamento como aproximação; expira entradas antigas
+    // de cards que não estão mais no quadro, para o localStorage não crescer para sempre.
+    const nowSec = Math.floor(Date.now() / 1000);
+    let touched = false;
+    unique.forEach(c => {
       if (labelEnteredAt.value[c.id] === undefined) {
-        labelEnteredAt.value[c.id] = c.timestamp || c.created_at || Math.floor(Date.now() / 1000);
+        labelEnteredAt.value[c.id] = c.timestamp || c.created_at || nowSec;
+        touched = true;
+      }
+    });
+    Object.keys(labelEnteredAt.value).forEach(id => {
+      if (!seen.has(Number(id)) && labelEnteredAt.value[id] < nowSec - LABEL_ENTERED_TTL) {
+        delete labelEnteredAt.value[id];
         touched = true;
       }
     });
     if (touched) saveLabelEnteredAt();
   } catch {
-    col.conversations = [];
+    targets.forEach(t => { if (columns.value[t]) columns.value[t].conversations = []; });
   } finally {
-    col.loading = false;
+    targets.forEach(t => { if (columns.value[t]) columns.value[t].loading = false; });
   }
 };
 
+// Recarrega só as colunas visíveis; as ocultas são buscadas quando forem reexibidas
 const fetchAll = async () => {
   isRefreshing.value = true;
-  await Promise.all(Object.keys(columns.value).map(fetchColumn));
+  messagesCache.clear();
+  Object.values(columns.value).forEach(col => {
+    if (hiddenColumns.value.has(col.title)) col.fetched = false;
+  });
+  await fetchLabels(Object.keys(columns.value).filter(t => !hiddenColumns.value.has(t)));
   isRefreshing.value = false;
+};
+
+// Mensagens da conversa (histórico de etiquetas): cache por conversa, compartilhado entre o
+// popup do card e o ícone de histórico; invalidado ao mover o card ou ao atualizar o quadro.
+const messagesCache = new Map();
+const getConvMessages = convId => {
+  if (!messagesCache.has(convId)) {
+    const request = axios
+      .get(`/api/v1/accounts/${accountId.value}/conversations/${convId}/messages`)
+      .then(res => (Array.isArray(res.data?.payload) ? res.data.payload : []))
+      .catch(() => {
+        messagesCache.delete(convId);
+        return [];
+      });
+    messagesCache.set(convId, request);
+  }
+  return messagesCache.get(convId);
 };
 
 // --- Card drag-and-drop ---
@@ -248,6 +309,7 @@ const onDrop = async (event, targetLabel) => {
   if (fromCol) fromCol.conversations = fromCol.conversations.filter(c => c.id !== convId);
   if (toCol) toCol.conversations.unshift({ ...conv, labels: newLabels });
 
+  messagesCache.delete(convId);
   // Movido manualmente agora: data exata, ao contrário da aproximação do fetch inicial
   labelEnteredAt.value[convId] = Math.floor(Date.now() / 1000);
   saveLabelEnteredAt();
@@ -343,9 +405,7 @@ const openCard = async conv => {
       }
     })(),
     // Histórico de etiquetas
-    axios.get(`/api/v1/accounts/${accountId.value}/conversations/${conv.id}/messages`)
-      .then(res => Array.isArray(res.data?.payload) ? res.data.payload : [])
-      .catch(() => []),
+    getConvMessages(conv.id),
   ]);
 
   cardHistory.value = { loading: false, timeline: buildLabelTimeline(msgs, labels.value) };
@@ -469,6 +529,12 @@ const labelColor = title => labelsMap.value[title]?.color ?? '#6b7280';
 // computed evita recalcular filtros 3× por coluna por render
 const filteredConvsMap = computed(() => {
   const q = filterSearch.value.trim().toLowerCase();
+  const fromTs = filterDateFrom.value
+    ? new Date(`${filterDateFrom.value}T00:00:00`).getTime() / 1000
+    : null;
+  const toTs = filterDateTo.value
+    ? new Date(`${filterDateTo.value}T23:59:59`).getTime() / 1000
+    : null;
   const result = {};
   for (const col of labelColumns.value) {
     const deduped = col.conversations.filter(c =>
@@ -485,12 +551,10 @@ const filteredConvsMap = computed(() => {
     if (filterAssignee.value) {
       filtered = filtered.filter(c => String(c.meta?.assignee?.id) === String(filterAssignee.value));
     }
-    if (filterDateFrom.value) {
-      const fromTs = new Date(`${filterDateFrom.value}T00:00:00`).getTime() / 1000;
+    if (fromTs !== null) {
       filtered = filtered.filter(c => (labelEnteredAt.value[c.id] ?? 0) >= fromTs);
     }
-    if (filterDateTo.value) {
-      const toTs = new Date(`${filterDateTo.value}T23:59:59`).getTime() / 1000;
+    if (toTs !== null) {
       filtered = filtered.filter(c => (labelEnteredAt.value[c.id] ?? 0) <= toTs);
     }
     result[col.title] = { convs: filtered, total: deduped.length };
@@ -608,17 +672,13 @@ const fmtDateTime = ts => {
 const openHistory = async (conv, event) => {
   event.stopPropagation();
   historyConvId.value = conv.id;
-  // Invalida cache se a conversa foi movida desde a última busca (remove cache)
-  // Re-fetch sempre para garantir dados atualizados após drag-and-drop
+  // Mensagens vêm do cache (invalidado ao mover o card ou atualizar o quadro)
   historyData.value = {
     ...historyData.value,
     [conv.id]: { loading: true, timeline: [], convName: conv.meta?.sender?.name },
   };
   try {
-    const res = await axios.get(
-      `/api/v1/accounts/${accountId.value}/conversations/${conv.id}/messages`
-    );
-    const msgs = Array.isArray(res.data?.payload) ? res.data.payload : [];
+    const msgs = await getConvMessages(conv.id);
     historyData.value = {
       ...historyData.value,
       [conv.id]: { loading: false, timeline: buildLabelTimeline(msgs, labels.value), convName: conv.meta?.sender?.name },
