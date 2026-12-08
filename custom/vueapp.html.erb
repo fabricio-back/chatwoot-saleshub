@@ -133,14 +133,17 @@
           el.textContent = css;
         }
 
+        // Usa a rota pública /account_theme/:id (CSS gerado no servidor). A API /api/v1/accounts/:id
+        // exige os cabeçalhos de autenticação do Chatwoot e respondia 401 a este fetch.
         function loadTheme(accountId) {
-          fetch('/api/v1/accounts/'+accountId, { credentials: 'include' })
-            .then(function(r){ return r.ok ? r.json() : null; })
-            .then(function(data){
-              var color = data && data.custom_attributes && data.custom_attributes.theme_primary_color;
-              if (color) injectCSS(color);
-            })
-            .catch(function(){});
+          var link = document.getElementById(STYLE_ID + '-link');
+          if (!link) {
+            link = document.createElement('link');
+            link.id = STYLE_ID + '-link';
+            link.rel = 'stylesheet';
+            document.head.appendChild(link);
+          }
+          link.href = '/account_theme/' + accountId;
         }
 
         function detectAndApply() {
