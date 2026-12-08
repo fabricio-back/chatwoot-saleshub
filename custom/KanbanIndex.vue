@@ -254,7 +254,14 @@ const fetchLabels = async titles => {
     });
     if (touched) saveLabelEnteredAt();
   } catch {
-    targets.forEach(t => { if (columns.value[t]) columns.value[t].conversations = []; });
+    // Marca como buscada mesmo com erro: evita refazer a busca a cada atualização das etiquetas
+    // (loop de requisições). O botão "Atualizar" continua permitindo tentar de novo.
+    targets.forEach(t => {
+      const col = columns.value[t];
+      if (!col) return;
+      col.conversations = [];
+      col.fetched = true;
+    });
   } finally {
     targets.forEach(t => { if (columns.value[t]) columns.value[t].loading = false; });
   }
