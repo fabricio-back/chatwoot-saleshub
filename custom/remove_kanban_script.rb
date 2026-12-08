@@ -10,7 +10,7 @@ Rails.application.config.after_initialize do
       if defined?(DashboardApp)
         unwanted_names = [
           'kanban', 'Conexões', 'Conexoes', 'Chats Internos',
-          'Projetos', 'Chatbot Flows', 'Config Extra'
+          'Projetos', 'Chatbot', 'Config Extra'
         ]
 
         # Usa binds parametrizados — evita string interpolation em SQL

@@ -123,6 +123,8 @@ COPY ./custom/remove_kanban_script.rb /app/config/initializers/remove_kanban_scr
 COPY ./custom/account_dashboard_patch.rb /app/config/initializers/account_dashboard_patch.rb
 # Tema dinâmico de cores por conta — rota GET /account_theme/:account_id
 COPY ./custom/account_theme_initializer.rb /app/config/initializers/account_theme_initializer.rb
+# Segurança por conta (agent_see_all off, cor do tema, abas ocultas) — aplicado ao subir o servidor
+COPY ./custom/account_security_defaults.rb /app/config/initializers/account_security_defaults.rb
 # (contact_conversations_filter.rb removido: desde a v4.20 o Contacts::ConversationsController
 #  já filtra via Conversations::PermissionFilterService customizado acima)
 # Remove agente anterior dos participantes ao trocar o assignee
